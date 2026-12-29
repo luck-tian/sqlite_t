@@ -60,6 +60,22 @@ concept SqlBlobSpan =
     std::convertible_to<T, std::span<const std::uint8_t>> ||
     std::convertible_to<T, std::span<const std::byte>>;
 
+template <typename T>
+concept SqlScalarParam =
+    std::same_as<std::remove_cvref_t<T>, std::nullptr_t> ||
+    std::same_as<std::remove_cvref_t<T>, std::nullopt_t> ||
+    SqlBoolean<T> || SqlIntegral<T> || SqlFloating<T> || SqlText<T> || SqlBlobSpan<T>;
+
+template <typename T>
+struct is_optional_sql_scalar : std::false_type {};
+
+template <SqlScalarParam U>
+struct is_optional_sql_scalar<std::optional<U>> : std::true_type {};
+
+template <typename T>
+concept SqlBindableParam =
+    SqlScalarParam<T> || is_optional_sql_scalar<std::remove_cvref_t<T>>::value;
+
 enum class step_status {
     row,
     done,
@@ -139,10 +155,7 @@ public:
     }
 
     /// Binds all positional `?` parameters (`1..=N`) in a single zero-overhead fold expression.
-    template <typename... Args>
-        requires (requires(sqlite3_prepared_statement& s, Args&& a) {
-            s.bind_one(1, std::forward<Args>(a));
-        } && ...)
+    template <SqlBindableParam... Args>
     void bind_all(Args&&... args) {
         reset();
         int idx = 1;
