@@ -1,136 +1,166 @@
 #include "database_handler.h"
-#include <iostream>
 
-namespace zol
-{
+#include <climits>
 
-    namespace sqlite
-    {
-        sqlite3_prepared_statement::sqlite3_prepared_statement(sqlite3_database *db, const std::string &sql)
-        {
-            sqlite3_stmt *stmt_handle;
-            int result_code = sqlite3_prepare_v2(db->get_handle(), sql.c_str(), -1, &stmt_handle, 0);
-            if (SQLITE_OK != result_code)
-            {
-                std::cout << "sqlite prepared sql fail sql" <<  sql << std::endl;
-            }
-            else
-            {
-                std::cout << "sqlite prepared sql success sql" <<  sql << std::endl;
-                this->handle_ = stmt_handle;
-            }
-        }
+namespace zol::sqlite {
 
-        sqlite3_prepared_statement::operator bool() const
-        {
-            return this->is_finalized_;
-        }
-
-        sqlite3_stmt *sqlite3_prepared_statement::get_statement_handle()
-        {
-            return this->handle_;
-        }
-
-        std::shared_ptr<sqlite3_cursor> sqlite3_prepared_statement::query(bind_value bind)
-        {
-            return *this ? nullptr : [&, this]
-            {
-                int result_code = sqlite3_reset(this->handle_);
-                if (SQLITE_OK != result_code)
-                    return std::shared_ptr<sqlite3_cursor>(nullptr);
-                bind(this);
-                return std::make_shared<sqlite3_cursor>(this);
-            }();
-        }
-
-        // SQLITE_ROW SQLITE_DONE SQLITE_BUSY
-        int sqlite3_prepared_statement::step()
-        {
-            int errcode = sqlite3_step(this->handle_);
-            if (errcode == SQLITE_ROW) {
-                return 0;
-            }
-            else if (errcode == SQLITE_DONE) {
-                return 1;
-            }
-            return -1;
-        }
-
-        sqlite3_prepared_statement *sqlite3_prepared_statement::step_this()
-        {
-            sqlite3_step(this->handle_);
-            return this;
-        }
-
-        void sqlite3_prepared_statement::reset_query()
-        {
-            int result_code = sqlite3_reset(this->handle_);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite reset fail code " << result_code << std::endl;
-        }
-
-        void sqlite3_prepared_statement::dispose()
-        {
-            if (*this)
-                return;
-            this->is_finalized_ = true;
-            sqlite3_finalize(this->handle_);
-        }
-
-        int sqlite3_prepared_statement::bind_integer(int index, int value)
-        {
-            int result_code = sqlite3_bind_int(this->handle_, index, value);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind int fail code " << result_code << std::endl;
-            return result_code;
-        }
-
-        int sqlite3_prepared_statement::bind_double(int index, double value)
-        {
-            int result_code = sqlite3_bind_double(this->handle_, index, value);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind double fail code " << result_code << std::endl;
-            return result_code;
-        }
-       
-
-        int sqlite3_prepared_statement::bind_byte_buffer(int index, const void *value, unsigned long long int len)
-        {
-            int result_code = sqlite3_bind_blob(this->handle_, index, value, len, SQLITE_STATIC);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind blob fail code " << result_code << std::endl;
-            return result_code;
-        }
-
-        int sqlite3_prepared_statement::bind_text(int index, const char* value) {
-            int result_code = sqlite3_bind_text(this->handle_, index, value, -1, SQLITE_TRANSIENT);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind text fail code " << result_code << std::endl;
-            return result_code;
-        }
-
-        int sqlite3_prepared_statement::bind_string(int index, const std::string &value)
-        {
-            int result_code = sqlite3_bind_text(this->handle_, index, value.c_str(), -1, SQLITE_TRANSIENT);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind text fail code " << result_code << std::endl;
-            return result_code;
-        }
-
-        int sqlite3_prepared_statement::bind_long(int index, long long int value)
-        {
-            int result_code = sqlite3_bind_int64(this->handle_, index, value);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind long fail code " << result_code << std::endl;
-            return result_code;
-        }
-
-        int sqlite3_prepared_statement::bind_null(int index)
-        {
-            int result_code = sqlite3_bind_null(this->handle_, index);
-            if (SQLITE_OK != result_code)
-                std::cout << "sqlite bind null fail code " << result_code << std::endl;
-            return result_code;
-        }
+sqlite3_prepared_statement::sqlite3_prepared_statement(sqlite3_database& db, std::string_view sql) {
+    if (!db) {
+        throw sqlite_error(SQLITE_MISUSE, "Cannot prepare statement on closed SQLite database");
     }
-} // namespace zol
+    if (sql.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw sqlite_error(SQLITE_TOOBIG, "SQL statement exceeds maximum byte length");
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const int rc = sqlite3_prepare_v2(
+        db.native_handle(),
+        sql.data(),
+        static_cast<int>(sql.size()),
+        &stmt,
+        nullptr
+    );
+    if (rc != SQLITE_OK) {
+        const char* msg = sqlite3_errmsg(db.native_handle());
+        throw sqlite_error(rc, std::string("sqlite3_prepare_v2 failed: ") + (msg ? msg : "unknown"));
+    }
+    handle_ = stmt;
+}
+
+sqlite3_prepared_statement::~sqlite3_prepared_statement() noexcept {
+    finalize();
+}
+
+sqlite3_prepared_statement::sqlite3_prepared_statement(
+    sqlite3_prepared_statement&& other
+) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)),
+      is_finalized_(std::exchange(other.is_finalized_, true)) {}
+
+sqlite3_prepared_statement& sqlite3_prepared_statement::operator=(
+    sqlite3_prepared_statement&& other
+) noexcept {
+    if (this != &other) {
+        finalize();
+        handle_ = std::exchange(other.handle_, nullptr);
+        is_finalized_ = std::exchange(other.is_finalized_, true);
+    }
+    return *this;
+}
+
+int sqlite3_prepared_statement::bind_null(int index) noexcept {
+    return handle_ ? sqlite3_bind_null(handle_, index) : SQLITE_MISUSE;
+}
+
+int sqlite3_prepared_statement::bind_bool(int index, bool value) noexcept {
+    return handle_ ? sqlite3_bind_int(handle_, index, value ? 1 : 0) : SQLITE_MISUSE;
+}
+
+int sqlite3_prepared_statement::bind_int(int index, int value) noexcept {
+    return handle_ ? sqlite3_bind_int(handle_, index, value) : SQLITE_MISUSE;
+}
+
+int sqlite3_prepared_statement::bind_int64(int index, std::int64_t value) noexcept {
+    return handle_
+               ? sqlite3_bind_int64(handle_, index, static_cast<sqlite3_int64>(value))
+               : SQLITE_MISUSE;
+}
+
+int sqlite3_prepared_statement::bind_double(int index, double value) noexcept {
+    return handle_ ? sqlite3_bind_double(handle_, index, value) : SQLITE_MISUSE;
+}
+
+int sqlite3_prepared_statement::bind_text(int index, std::string_view value) noexcept {
+    if (!handle_) {
+        return SQLITE_MISUSE;
+    }
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return SQLITE_TOOBIG;
+    }
+    return sqlite3_bind_text(
+        handle_,
+        index,
+        value.empty() ? "" : value.data(),
+        static_cast<int>(value.size()),
+        SQLITE_TRANSIENT
+    );
+}
+
+int sqlite3_prepared_statement::bind_blob(
+    int index,
+    std::span<const std::uint8_t> bytes
+) noexcept {
+    if (!handle_) {
+        return SQLITE_MISUSE;
+    }
+    if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return SQLITE_TOOBIG;
+    }
+    static constexpr std::uint8_t kEmptyByte = 0;
+    return sqlite3_bind_blob(
+        handle_,
+        index,
+        bytes.empty() ? static_cast<const void*>(&kEmptyByte) : bytes.data(),
+        static_cast<int>(bytes.size()),
+        SQLITE_TRANSIENT
+    );
+}
+
+int sqlite3_prepared_statement::bind_blob(
+    int index,
+    std::span<const std::byte> bytes
+) noexcept {
+    return bind_blob(
+        index,
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(bytes.data()),
+            bytes.size()
+        )
+    );
+}
+
+step_status sqlite3_prepared_statement::step() noexcept {
+    if (!handle_ || is_finalized_) {
+        return step_status::error;
+    }
+    const int rc = sqlite3_step(handle_);
+    if (rc == SQLITE_ROW) {
+        return step_status::row;
+    }
+    if (rc == SQLITE_DONE) {
+        return step_status::done;
+    }
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+        return step_status::busy;
+    }
+    return step_status::error;
+}
+
+void sqlite3_prepared_statement::step_done() {
+    if (!handle_ || is_finalized_) {
+        throw sqlite_error(SQLITE_MISUSE, "Cannot step finalized SQLite statement");
+    }
+    const int rc = sqlite3_step(handle_);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        sqlite3* db = sqlite3_db_handle(handle_);
+        const char* msg = db ? sqlite3_errmsg(db) : "sqlite3_step failed";
+        throw sqlite_error(rc, msg ? msg : "sqlite3_step failed");
+    }
+}
+
+void sqlite3_prepared_statement::reset() noexcept {
+    if (handle_ && !is_finalized_) {
+        sqlite3_reset(handle_);
+        sqlite3_clear_bindings(handle_);
+    }
+}
+
+void sqlite3_prepared_statement::finalize() noexcept {
+    if (handle_ && !is_finalized_) {
+        sqlite3_finalize(handle_);
+    }
+    handle_ = nullptr;
+    is_finalized_ = true;
+}
+
+} // namespace zol::sqlite
