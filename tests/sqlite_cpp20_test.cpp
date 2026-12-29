@@ -1,12 +1,13 @@
 #include "../database_handler.h"
 
-#include <cassert>
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
-#include <cstring>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -15,11 +16,20 @@ using zol::sqlite::sqlite3_database;
 using zol::sqlite::sqlite3_prepared_statement;
 using zol::sqlite::sqlite_error;
 
+#define CHECK(expr)                                                               \
+    do {                                                                          \
+        if (!(expr)) {                                                            \
+            std::cerr << "[FAIL] Check failed at line " << __LINE__ << ": "       \
+                      << #expr << '\n';                                           \
+            std::abort();                                                         \
+        }                                                                         \
+    } while (false)
+
 namespace {
 
 void test_concepts_binding_and_zero_copy_views() {
     sqlite3_database db(":memory:");
-    assert(!db.table_exists("ledger_events"));
+    CHECK(!db.table_exists("ledger_events"));
 
     db.execute(R"(
         CREATE TABLE ledger_events (
@@ -33,7 +43,7 @@ void test_concepts_binding_and_zero_copy_views() {
         );
         CREATE INDEX idx_ledger_account ON ledger_events(account_key);
     )");
-    assert(db.table_exists("ledger_events"));
+    CHECK(db.table_exists("ledger_events"));
 
     const std::vector<std::uint8_t> raw_blob{0xDE, 0xAD, 0xBE, 0xEF, 0x42};
     const std::optional<std::string> null_note = std::nullopt;
@@ -63,28 +73,28 @@ void test_concepts_binding_and_zero_copy_views() {
         "SELECT account_key, amount_cents, ratio, active, note, payload FROM ledger_events ORDER BY id ASC;"
     );
 
-    assert(cur.next());
-    assert(cur.text_view(0) == "acct:alpha");
-    assert(cur.int64_value(1) == 125000);
-    assert(cur.double_value(2) > 0.98 && cur.double_value(2) < 0.99);
-    assert(cur.int_value(3) == 1);
-    assert(cur.is_null(4));
-    assert(!cur.optional_string(4).has_value());
+    CHECK(cur.next());
+    CHECK(cur.text_view(0) == "acct:alpha");
+    CHECK(cur.int64_value(1) == 125000);
+    CHECK(cur.double_value(2) > 0.98 && cur.double_value(2) < 0.99);
+    CHECK(cur.int_value(3) == 1);
+    CHECK(cur.is_null(4));
+    CHECK(!cur.optional_string(4).has_value());
 
     const auto span0 = cur.blob_span(5);
-    assert(span0.size() == raw_blob.size());
-    assert(std::equal(span0.begin(), span0.end(), raw_blob.begin()));
+    CHECK(span0.size() == raw_blob.size());
+    CHECK(std::equal(span0.begin(), span0.end(), raw_blob.begin()));
 
-    assert(cur.next());
-    assert(cur.text_view(0) == "acct:beta");
-    assert(cur.optional_string(4).value() == "settled");
-    assert(!cur.next());
+    CHECK(cur.next());
+    CHECK(cur.text_view(0) == "acct:beta");
+    CHECK(cur.optional_string(4).value() == "settled");
+    CHECK(!cur.next());
 
     const auto plan = db.explain_query_plan(
         "SELECT amount_cents FROM ledger_events WHERE account_key = ?;",
         [](sqlite3_prepared_statement& st) { st.bind_text(1, "acct:alpha"); }
     );
-    assert(!plan.empty());
+    CHECK(!plan.empty());
 }
 
 void test_raii_transaction_commit_and_auto_rollback() {
@@ -109,7 +119,7 @@ void test_raii_transaction_commit_and_auto_rollback() {
         }
 
         auto count_after_commit = db.query_scalar_int64("SELECT COUNT(*) FROM kv;");
-        assert(count_after_commit.value_or(0) == 250);
+        CHECK(count_after_commit.value_or(0) == 250);
 
         // 2. Scope-exit automatic rollback when .commit() is NOT called
         {
@@ -119,15 +129,15 @@ void test_raii_transaction_commit_and_auto_rollback() {
             // `tx` leaves scope without `tx.commit()` -> must auto-rollback!
         }
 
-        assert(!db.in_transaction());
+        CHECK(!db.in_transaction());
         auto count_after_rollback = db.query_scalar_int64("SELECT COUNT(*) FROM kv;");
-        assert(count_after_rollback.value_or(0) == 250);
+        CHECK(count_after_rollback.value_or(0) == 250);
 
         // 3. Move semantics verification
         sqlite3_database moved_db = std::move(db);
-        assert(!static_cast<bool>(db));
-        assert(static_cast<bool>(moved_db));
-        assert(moved_db.query_scalar_int64("SELECT COUNT(*) FROM kv;").value() == 250);
+        CHECK(!static_cast<bool>(db));
+        CHECK(static_cast<bool>(moved_db));
+        CHECK(moved_db.query_scalar_int64("SELECT COUNT(*) FROM kv;").value() == 250);
     }
 
     std::error_code ec;
