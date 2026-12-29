@@ -1,169 +1,216 @@
 #include "database_handler.h"
 
-#ifdef _WIN32
-#include <io.h>
-#include <direct.h>
-#else // _WIN32
-#include <sys/stat.h>
-#include <dirent.h>
-#endif // _WIN32
-#include <iostream>
-namespace zol
-{
-    namespace sqlite
-    {
-        sqlite3_database::sqlite3_database(const std::string &file_name)
-        {
+#include <filesystem>
 
-             if ((access(file_name.c_str(), 00)) != 0)
-            {
-                std::string::size_type n;
-                std::string::size_type start_search = 0;
-                n = file_name.find("/", start_search);
-                if(n == 0){
-                    n = file_name.find("/", 1);
-                }
-                while (n != std::string::npos) {
-                    std::string path(file_name, 0, n);
-#ifdef _WIN32
-                    if (_mkdir(path.c_str()) != 0) {
-                        std::cout << "file dir create fail " << path.c_str() << std::endl;
-                    }
-#else // _WIN32
-                    if (mkdir(path.c_str(), S_IRUSR | S_IWUSR | S_IXUSR | S_IRWXG | S_IRWXO) != 0 && errno != EEXIST) {
-                        std::cout << "file dir create fail " << path.c_str() << std::endl;
-                    }
-#endif // _WIN32
-                    start_search = n + 1;
-                    n = file_name.find("/", start_search);
-                }
-            }
-            int result = sqlite3_open(file_name.c_str(), &this->handle_);
-            if (SQLITE_OK != result)
-            {
-                std::cout << "sqlite open db fail code :" << result << std::endl;
-            }
-            else
-            {
-                 std::cout << "sqlite open db sucess :" << file_name << std::endl;
-                this->is_open_ = true;
-            }
+namespace zol::sqlite {
+
+transaction_guard::transaction_guard(sqlite3_database& db) : db_(&db), active_(true) {
+    db_->begin_transaction();
+}
+
+transaction_guard::~transaction_guard() noexcept {
+    if (active_ && db_) {
+        db_->rollback_transaction();
+    }
+}
+
+transaction_guard::transaction_guard(transaction_guard&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr)),
+      active_(std::exchange(other.active_, false)) {}
+
+transaction_guard& transaction_guard::operator=(transaction_guard&& other) noexcept {
+    if (this != &other) {
+        if (active_ && db_) {
+            db_->rollback_transaction();
         }
+        db_ = std::exchange(other.db_, nullptr);
+        active_ = std::exchange(other.active_, false);
+    }
+    return *this;
+}
 
+void transaction_guard::commit() {
+    if (!active_ || !db_) {
+        throw sqlite_error(SQLITE_MISUSE, "Transaction is no longer active");
+    }
+    db_->commit_transaction();
+    active_ = false;
+}
 
-        sqlite3_database::operator bool() const
-        {
-            return this->is_open_;
-        }
+void transaction_guard::rollback() noexcept {
+    if (active_ && db_) {
+        db_->rollback_transaction();
+        active_ = false;
+    }
+}
 
-        sqlite3_database::~sqlite3_database()
-        {
-            close();
-            this->is_open_ = false;
-        }
-
-        bool sqlite3_database::table_exists(const std::string &table_name)
-        {
-            std::string sql("SELECT rowid FROM sqlite_master WHERE type 'table' AND name=?;");
-            return execute_int(sql, [&](sqlite3_prepared_statement* statement)
-                { statement->bind_string(0, table_name); });
-        }
-
-        std::shared_ptr<sqlite3_prepared_statement> sqlite3_database::execute_fast(const std::string &sql)
-        {
-            return std::make_shared<sqlite3_prepared_statement>(this, sql);
-        }
-
-        int sqlite3_database::execute_int(const std::string &sql, bind_value bind)
-        {
-            return *this ? [&]
-            {
-                std::shared_ptr<sqlite3_cursor> cursor = query_finalized(sql, bind);
-                if (cursor && cursor->next())
-                {
-                    auto int_value_ = cursor->int_value(0);
-                    cursor->dispose();
-                    return int_value_;
-                }
-                else
-                {
-                    return -1;
-                }
-            }()
-                         : -1;
-        }
-
-        void sqlite3_database::explain_query(std::string &sql, bind_value bind)
-        {
-            if (*this)
-            {
-                static const char *explain = "EXPLAIN QUERY PLAN ";
-                std::shared_ptr<sqlite3_cursor> cursor =
-                    sqlite3_prepared_statement(this, sql.insert(0, explain))
-                        .query(bind);
-                std::string explain_log_info;
-                while (cursor->next())
-                {
-                    int count = cursor->get_column_count();
-                    for (; count > 0; count--)
-                    {
-                        explain_log_info
-                            .append(reinterpret_cast<const char *>(cursor->string_value(count)))
-                            .append(",");
-                    }
-                    std::cout << "EXPLAIN QUERY PLAN " << explain_log_info << std::endl;
-                }
-                cursor->dispose();
-            }
-        }
-
-        std::shared_ptr<sqlite3_cursor>
-            sqlite3_database::query_finalized(const std::string& sql, bind_value bind)
-        {
-            if(!*this){
-                return {};
-            }else{
-                return (new sqlite3_prepared_statement(this, sql))->query(bind);
-            }
-        }
-
-        sqlite3 *sqlite3_database::get_handle()
-        {
-            return this->handle_;
-        }
-
-        void sqlite3_database::close()
-        {
-            if (*this)
-            {
-                commit_transaction();
-                int result = sqlite3_close(this->handle_);
-                if (SQLITE_OK != result)
-                {
-                    std::cout << "sqlite close db fail code" << result << std::endl;
-                }
-                this->is_open_ = false;
-            }
-        }
-
-        bool sqlite3_database::begin_transaction()
-        {
-
-            return !this->in_transaction_ ? [&]
-            {
-                this->in_transaction_ = true;
-                return !sqlite3_exec(this->handle_, "BEGIN", 0, 0, 0);
-            }() : -1;
-        }
-
-        bool sqlite3_database::commit_transaction()
-        {
-
-            return !this->in_transaction_ ? [&]
-            {
-                this->in_transaction_ = false;
-                return !sqlite3_exec(this->handle_, "COMMIT", 0, 0, 0);
-            }() : -1;
+// ============================================================================
+// sqlite3_database
+// ============================================================================
+sqlite3_database::sqlite3_database(std::string_view file_path, int busy_timeout_ms) {
+    const std::string path_str(file_path);
+    if (path_str != ":memory:" && !path_str.starts_with("file:")) {
+        const std::filesystem::path fs_path(path_str);
+        if (fs_path.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(fs_path.parent_path(), ec);
         }
     }
-} // namespace zol
+
+    const int rc = sqlite3_open_v2(
+        path_str.c_str(),
+        &handle_,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        nullptr
+    );
+    if (rc != SQLITE_OK) {
+        const std::string msg = handle_ ? sqlite3_errmsg(handle_) : "sqlite3_open_v2 failed";
+        if (handle_) {
+            sqlite3_close_v2(handle_);
+            handle_ = nullptr;
+        }
+        throw sqlite_error(rc, msg);
+    }
+
+    is_open_ = true;
+    if (busy_timeout_ms > 0) {
+        sqlite3_busy_timeout(handle_, busy_timeout_ms);
+    }
+}
+
+sqlite3_database::~sqlite3_database() noexcept {
+    close();
+}
+
+sqlite3_database::sqlite3_database(sqlite3_database&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)),
+      is_open_(std::exchange(other.is_open_, false)),
+      in_transaction_(std::exchange(other.in_transaction_, false)) {}
+
+sqlite3_database& sqlite3_database::operator=(sqlite3_database&& other) noexcept {
+    if (this != &other) {
+        close();
+        handle_ = std::exchange(other.handle_, nullptr);
+        is_open_ = std::exchange(other.is_open_, false);
+        in_transaction_ = std::exchange(other.in_transaction_, false);
+    }
+    return *this;
+}
+
+void sqlite3_database::enable_wal_mode() {
+    execute("PRAGMA journal_mode = WAL;");
+    execute("PRAGMA synchronous = NORMAL;");
+    execute("PRAGMA foreign_keys = ON;");
+}
+
+void sqlite3_database::execute(std::string_view sql) {
+    if (!*this) {
+        throw sqlite_error(SQLITE_MISUSE, "SQLite database is closed");
+    }
+    char* err_msg = nullptr;
+    const std::string owned_sql(sql);
+    const int rc = sqlite3_exec(handle_, owned_sql.c_str(), nullptr, nullptr, &err_msg);
+    if (rc != SQLITE_OK) {
+        const std::string msg = err_msg ? err_msg : "sqlite3_exec failed";
+        if (err_msg) {
+            sqlite3_free(err_msg);
+        }
+        throw sqlite_error(rc, msg);
+    }
+}
+
+std::optional<std::int64_t> sqlite3_database::query_scalar_int64(
+    std::string_view sql,
+    bind_value binder
+) {
+    sqlite3_prepared_statement stmt(*this, sql);
+    if (binder) {
+        binder(stmt);
+    }
+    sqlite3_cursor cur(std::move(stmt));
+    if (!cur.next()) {
+        return std::nullopt;
+    }
+    return cur.optional_int64(0);
+}
+
+bool sqlite3_database::table_exists(std::string_view table_name) {
+    auto cur = query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+        table_name
+    );
+    return cur.next();
+}
+
+std::vector<std::string> sqlite3_database::explain_query_plan(
+    std::string_view sql,
+    bind_value binder
+) {
+    std::string explain_sql = "EXPLAIN QUERY PLAN ";
+    explain_sql.append(sql);
+
+    sqlite3_prepared_statement stmt(*this, explain_sql);
+    if (binder) {
+        binder(stmt);
+    }
+    sqlite3_cursor cur(std::move(stmt));
+    std::vector<std::string> lines;
+    while (cur.next()) {
+        const int cols = cur.column_count();
+        if (cols >= 4) {
+            lines.emplace_back(cur.string_value(3));
+        } else if (cols > 0) {
+            lines.emplace_back(cur.string_value(cols - 1));
+        }
+    }
+    return lines;
+}
+
+transaction_guard sqlite3_database::transaction() {
+    return transaction_guard(*this);
+}
+
+void sqlite3_database::begin_transaction() {
+    if (in_transaction_) {
+        throw sqlite_error(SQLITE_MISUSE, "Nested begin_transaction() is not allowed");
+    }
+    execute("BEGIN IMMEDIATE TRANSACTION;");
+    in_transaction_ = true;
+}
+
+void sqlite3_database::commit_transaction() {
+    if (!in_transaction_) {
+        throw sqlite_error(SQLITE_MISUSE, "commit_transaction() called without active transaction");
+    }
+    execute("COMMIT;");
+    in_transaction_ = false;
+}
+
+void sqlite3_database::rollback_transaction() noexcept {
+    if (!in_transaction_ || !*this) {
+        return;
+    }
+    sqlite3_exec(handle_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    in_transaction_ = false;
+}
+
+std::int64_t sqlite3_database::last_insert_rowid() const noexcept {
+    return handle_ ? static_cast<std::int64_t>(sqlite3_last_insert_rowid(handle_)) : 0;
+}
+
+int sqlite3_database::changes() const noexcept {
+    return handle_ ? sqlite3_changes(handle_) : 0;
+}
+
+void sqlite3_database::close() noexcept {
+    if (handle_ && is_open_) {
+        if (in_transaction_) {
+            rollback_transaction();
+        }
+        sqlite3_close_v2(handle_);
+    }
+    handle_ = nullptr;
+    is_open_ = false;
+}
+
+} // namespace zol::sqlite
