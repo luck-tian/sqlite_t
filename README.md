@@ -1,7 +1,9 @@
 # `sqlite_t` — Modern C++20 RAII SQLite3 Engine Wrapper
 
-[![CI](https://github.com/luck-tian/sqlite_t/actions/workflows/ci.yml/badge.svg)](https://github.com/luck-tian/sqlite_t/actions/workflows/ci.yml)
+[![CI](https://github.com/htianlabs/sqlite_t/actions/workflows/ci.yml/badge.svg)](https://github.com/htianlabs/sqlite_t/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/htianlabs/sqlite_t?color=brightgreen)](https://github.com/htianlabs/sqlite_t/releases)
 [![C++20](https://img.shields.io/badge/Standard-C%2B%2B20-blue.svg)](./CMakeLists.txt)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
 Lightweight, zero-overhead **Modern C++20** data-access layer (`zol::sqlite`) around embedded SQLite3—featuring **C++20 `concepts`-constrained variadic parameter binding**, **zero-copy `std::string_view` & `std::span<const uint8_t>` column readers**, **move-only RAII statement lifecycles**, and **exception-safe ACID `transaction_guard`**.
 
